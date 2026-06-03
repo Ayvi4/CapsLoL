@@ -9,7 +9,7 @@
  */
 
 /* ================================================================== */
-/*  Unicode                                                            */
+/*  Unicode                                                           */
 /* ================================================================== */
 #ifndef UNICODE
 #define UNICODE
@@ -19,15 +19,15 @@
 #endif
 
 #include <windows.h>
-#include <string.h>
 #include <wchar.h>
 
 /* ================================================================== */
-/*  Константы                                                          */
+/*  Константы                                                         */
 /* ================================================================== */
 #define WM_TRAYICON      (WM_USER + 1)
 #define ID_TRAY_EXIT     1001
 #define ID_TRAY_AUTORUN  1002
+#define TRAY_ICON_ID     1
 
 #define REG_RUN_KEY      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define APP_NAME_W       L"CapsLoL"
@@ -37,16 +37,16 @@
 #define WND_CLASS_NAME   L"CapsLoL_Hidden_WndClass"
 
 /* ================================================================== */
-/*  Контекст приложения (всё глобальное состояние в одной структуре)   */
+/*  Контекст приложения (всё глобальное состояние в одной структуре)  */
 /* ================================================================== */
 static struct AppContext {
     HHOOK           hook;           /* дескриптор низкоуровневого хука */
     HWND            hwnd;           /* скрытое message-only окно       */
-    NOTIFYICONDATAW nid;            /* структура иконки трея          */
-    HANDLE          hMutex;         /* mutex для single-instance      */
+    NOTIFYICONDATAW nid;            /* структура иконки трея           */
+    HANDLE          hMutex;         /* mutex для single-instance       */
 
-    BOOL enabled;                   /* CapsLoL вкл/выкл               */
-    BOOL caps_is_held;              /* предохранитель автоповтора     */
+    BOOL enabled;                   /* CapsLoL вкл/выкл                */
+    BOOL caps_is_held;              /* предохранитель автоповтора      */
 } g_ctx = {
     /*
      * Явная инициализация: enabled = TRUE (программа запускается
@@ -62,31 +62,30 @@ static struct AppContext {
 /* ================================================================== */
 /*  Вспомогательная утилита: путь к .exe в кавычках для реестра       */
 /* ================================================================== */
-static BOOL GetQuotedAppPathW(WCHAR* buffer, DWORD bufferSize)
+/* Возвращает длину строки (без учета \0) или 0 в случае ошибки */
+static DWORD GetQuotedAppPathW(WCHAR* buffer, DWORD bufferSize)
 {
     WCHAR exePath[MAX_PATH];
-    DWORD len;
+    DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
 
-    len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
     if (len == 0 || len >= MAX_PATH)
-        return FALSE;
+        return 0;
 
     /* Нужно: " + path + " + \0 = len + 3 символа */
     if (bufferSize < len + 3)
-        return FALSE;
+        return 0;
 
     buffer[0] = L'"';
-    /* Ручное копирование с контролем границ (MinGW-safe) */
     for (DWORD i = 0; i < len; ++i)
-		buffer[1 + i] = exePath[i];
+        buffer[1 + i] = exePath[i];
     buffer[len + 1] = L'"';
     buffer[len + 2] = L'\0';
 
-    return TRUE;
+    return len + 2; 
 }
 
 /* ================================================================== */
-/*  Работа с реестром (автозагрузка)                                   */
+/*  Работа с реестром (автозагрузка)                                  */
 /* ================================================================== */
 
 /*
@@ -139,10 +138,12 @@ static void SetAutorun(BOOL enable)
 
         {
             WCHAR quoted[MAX_PATH + 3];
-            if (GetQuotedAppPathW(quoted, MAX_PATH + 3)) {
+            DWORD quotedLen = GetQuotedAppPathW(quoted, MAX_PATH + 3);
+            
+            if (quotedLen > 0) {
                 RegSetValueExW(hKey, APP_NAME_W, 0, REG_SZ,
                                (const BYTE*)quoted,
-                               (wcslen(quoted) + 1) * sizeof(WCHAR));
+                               (quotedLen + 1) * sizeof(WCHAR));
             }
         }
         RegCloseKey(hKey);
@@ -160,11 +161,17 @@ static void SetAutorun(BOOL enable)
  * При старте — синхронизировать запись в реестре (создать или
  * обновить, если путь изменился).
  */
-static void EnsureAutorunEntry(void)
+/* Обновляет путь в автозагрузке, только если запись уже существует */
+static void SyncExistingAutorunPath(void)
 {
     HKEY  hKey;
     LONG  result;
     BOOL  needsUpdate = FALSE;
+    
+    WCHAR quoted[MAX_PATH + 3];
+    DWORD quotedLen = GetQuotedAppPathW(quoted, MAX_PATH + 3);
+    
+    if (quotedLen == 0) return;
 
     result = RegOpenKeyExW(HKEY_CURRENT_USER, REG_RUN_KEY, 0,
                            KEY_READ | KEY_SET_VALUE, &hKey);
@@ -177,30 +184,25 @@ static void EnsureAutorunEntry(void)
 
         result = RegQueryValueExW(hKey, APP_NAME_W, NULL, &type,
                                   (LPBYTE)regValue, &size);
+                                  
         if (result == ERROR_SUCCESS && type == REG_SZ) {
-            WCHAR quoted[MAX_PATH + 3];
-            if (GetQuotedAppPathW(quoted, MAX_PATH + 3) &&
-                _wcsicmp(regValue, quoted) != 0)
-            {
+            if (_wcsicmp(regValue, quoted) != 0) {
                 needsUpdate = TRUE;
             }
         }
     }
 
     if (needsUpdate) {
-        WCHAR quoted[MAX_PATH + 3];
-        if (GetQuotedAppPathW(quoted, MAX_PATH + 3)) {
-            RegSetValueExW(hKey, APP_NAME_W, 0, REG_SZ,
-                           (const BYTE*)quoted,
-                           (wcslen(quoted) + 1) * sizeof(WCHAR));
-        }
+        RegSetValueExW(hKey, APP_NAME_W, 0, REG_SZ,
+                       (const BYTE*)quoted,
+                       (quotedLen + 1) * sizeof(WCHAR));
     }
 
     RegCloseKey(hKey);
 }
 
 /* ================================================================== */
-/*  Контекстное меню системного трея                                   */
+/*  Контекстное меню системного трея                                  */
 /* ================================================================== */
 static void ShowTrayMenu(void)
 {
@@ -337,7 +339,7 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam,
 }
 
 /* ================================================================== */
-/*  Оконная процедура (message-only window + трей)                     */
+/*  Оконная процедура (message-only window + трей)                    */
 /* ================================================================== */
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg,
                                 WPARAM wParam, LPARAM lParam)
@@ -348,7 +350,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg,
 
             g_ctx.nid.cbSize           = sizeof(NOTIFYICONDATAW);
             g_ctx.nid.hWnd             = hwnd;
-            g_ctx.nid.uID              = 1;
+            g_ctx.nid.uID              = TRAY_ICON_ID;
             g_ctx.nid.uFlags           = NIF_ICON | NIF_MESSAGE | NIF_TIP;
             g_ctx.nid.uCallbackMessage = WM_TRAYICON;
             g_ctx.nid.hIcon            = LoadIconW(NULL, IDI_APPLICATION);
@@ -359,7 +361,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg,
 
             Shell_NotifyIconW(NIM_ADD, &g_ctx.nid);
 
-            EnsureAutorunEntry();
+            SyncExistingAutorunPath();
             return 0;
 
         case WM_DESTROY:
@@ -393,7 +395,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg,
 }
 
 /* ================================================================== */
-/*  Точка входа (Unicode)                                              */
+/*  Точка входа (Unicode)                                             */
 /* ================================================================== */
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrevInst,
                     LPWSTR lpCmdLine, int nShow)
